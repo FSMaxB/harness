@@ -47,6 +47,7 @@ that Pi becomes the fallback.
 | R21 | Stretch goal: decision models (such as Jev) for auto mode, routing and decisions on demand. |
 | R22 | Stretch goal: voice in and voice out, for a spoken conversation with a session. |
 | R23 | Mermaid diagrams in model output are drawn in the terminal. |
+| R24 | Modes (execute, plan, explore) are defined as data: allowed tools, sandbox restrictions and a prompt. The core has no logic for a specific mode. |
 
 ## Principles
 
@@ -132,9 +133,10 @@ flowchart LR
   their own fsync and become durable with the result entry of the tool
   call that caused them.
 - Subagents are child sessions in the same daemon, linked to their parent.
-  They inherit the parent's mode and permission policy, and they can be
-  attached and inspected like any other session, for example in their own
-  Zellij pane.
+  They inherit the parent's permission policy. The parent's mode at the
+  moment a child starts bounds the child for as long as it runs (see
+  [Modes](#modes-r24)). They can be attached and inspected like any other
+  session, for example in their own Zellij pane.
 - No automatic compaction. Instead there is a manual `/compact` and a
   "fresh session from summary or plan" handoff (the Pi plan handoff).
 - Bridged sessions are **mirrors**: the bridged harness's transcript is
@@ -169,7 +171,7 @@ enum EntryKind {
     ToolCall(ToolCall),
     ToolResult(ToolResult),
     TurnInterrupted(Interruption),
-    ModeChanged(Mode),
+    ModeChanged { mode: Mode, message: String },
     CapabilitiesChanged(CapabilitySet),
     GrantRecorded(Grant),
     FileAccessed(FileAccess),
@@ -289,6 +291,78 @@ Antigravity, in-process inference.
   [O6](#o6-linux-file-interception)) sees accesses made through bash too.
   On macOS, detection is limited to the read tool and parsed commands.
 
+### Modes (R24)
+
+- A mode (execute, plan, explore) is a value, not code. The core never
+  names a specific mode. It reads the fields of the current mode and
+  applies them, so adding a mode means adding a value.
+- The modes are a table compiled into the binary. Nothing loads them from
+  config. The table marks one mode as the default. A new session starts
+  in it, and session start appends its `ModeChanged` entry like any other
+  mode change.
+- A mode encodes:
+  - **Prompt:** the mode's part of the hidden message that is appended
+    when the session enters the mode. A pure function renders that
+    message from the mode and the session's capability toggles
+    (principle 5), so it only names capabilities that can be called. The
+    message describes the complete state and says that it supersedes
+    earlier mode messages, so leaving a mode needs no text of its own.
+  - **Capabilities:** which of the four tools and which extra
+    capabilities may be called. The schemas stay declared (principle 2).
+    A call outside the set is rejected at call time. The session's own
+    toggles apply as well: a capability can be called when both the mode
+    and the session allow it.
+  - **Sandbox restrictions:** path rules to start with, for example a
+    read-only working tree in plan mode. Whether a mode can also restrict
+    the network or the unsandboxed escape hatch is decided in M5.
+- A mode sets what is allowed while it is active, so a mode change can
+  widen or narrow that. Secret paths, the protected write layer and the
+  confirmation for the escape hatch hold in every mode.
+- Narrowing only exists for child sessions. A child has two layers of
+  limits: its own, and the parent's from the moment the child starts. A
+  call needs both layers to allow it. The layers are never merged into
+  one value. A later mode change in the parent does not reach a running
+  child.
+- Behavior that looks specific to a mode belongs to a capability.
+  `submit_plan` and the fresh-session handoff are part of the plan
+  capability. The plan mode's capability set contains it; the mode adds
+  no logic. The capability, not the core, names the mode that the
+  handoff session starts in.
+- A `ModeChanged` entry holds the whole definition and the rendered
+  message, not an id. Replay then does not depend on the table in the
+  binary, and a recompile that edits a mode's prompt or the rendering
+  cannot change a message the model already received (principles 1 and
+  2).
+- A session keeps the limits from its entry until its next mode change.
+  A recompile that changes a mode's limits therefore does not reach a
+  resumed session, and the limits always agree with the message the
+  model was given.
+- **Subagent types** probably build on the same data. A subagent type
+  would name a mode and add what only a child session needs: a
+  description for the parent model to choose by, a task prompt, and a
+  default model and thinking level. The explore subagent is then a child
+  session that starts in the explore mode. How much the two share is open
+  (see [O8](#o8-modes-and-subagent-types)).
+
+Sketch of the mode type. This is illustrative, not final:
+
+```rust
+struct Mode {
+    id: ModeId,
+    label: String,
+    prompt: String,
+    limits: Limits,
+}
+
+/// What a session may do. It is one value so that a mode and a subagent
+/// type can share it, and so that a child session can hold its parent's
+/// limits as a second layer.
+struct Limits {
+    capabilities: CapabilitySet,
+    path_rules: Vec<PathRule>,
+}
+```
+
 ### Sandbox and execution environments
 
 Each session has one execution environment:
@@ -321,7 +395,7 @@ enum ExecutionEnvironment {
   prompts. Secrets are passed as sentinels in the environment and
   substituted by an egress proxy, only for allowed hosts (as in Pi).
 - **Policy model:**
-  - Path rules per mode.
+  - Path rules per mode (see [Modes](#modes-r24)).
   - Grants: once, session or always. Session grants are log entries.
   - Secret paths are denied even under broad grants.
   - A protected write layer covers `h`'s own config.
@@ -581,6 +655,28 @@ classes and grapheme-correct width.
 Decide in M2. The check is the skill: its rules have to hold for the
 chosen renderer.
 
+### O8: Modes and subagent types
+
+A mode and a subagent type both say which capabilities are allowed, how
+the sandbox is narrowed and what the model is told (R24). How much do they
+share?
+
+| Option | For | Against |
+| --- | --- | --- |
+| **A subagent type names a mode** and adds a description, a task prompt and a default model and thinking level | One definition for the explore mode and the explore subagent. One place that enforces limits. A child session is an ordinary session in a mode. | A type whose limits match no interactive mode needs a mode of its own, which the mode switcher then has to hide. |
+| **Both hold a `Limits` value**, in two separate tables | Each table has only the fields it needs | Two definitions to keep equal when a mode and a type mean the same limits |
+| **One table**: every mode can be started as a subagent | The smallest model | Modes get fields that only subagents use (description, model). Types get a label for a switcher they never appear in. |
+
+Decided for every option: how the parent's mode bounds the child. A
+session in plan mode must not get a subagent that writes, so a child has
+two layers of limits, its own and the parent's from the moment it starts,
+and a call needs both to allow it. A later mode change in the parent does
+not reach a running child.
+
+Decide when the subagent milestone arrives. Until then M5 keeps
+capabilities and sandbox restrictions in one `Limits` value, which every
+option can use.
+
 ## Milestones
 
 Each milestone ends with something usable. The order up to switch-over is
@@ -593,9 +689,9 @@ a proposal. Revise it as you go.
 | M2 | Full-screen TUI: layouts, module widgets, mouse, mermaid diagrams in the transcript (decide O7) | R4, R23 |
 | M3 | Skills and AGENTS.md, session name, notifications, the question capability (an always-declared tool, provisional until O1), the module hook trait | Config compatibility, R13 |
 | M4 | Host sandbox on macOS: Seatbelt plus path rules and grants; network allowlist and secret proxy | R6 (host, macOS) |
-| M5 | Capability toggling (decide O1), plan and explore modes, web tools | R3 |
+| M5 | Capability toggling (decide O1), modes as data (execute, plan, explore), web tools | R3, R24 |
 | M6 | OpenAI-compatible local provider at parity with the bridge (capabilities, modes), tree branching | R1 (tree), R11. **Switch-over.** |
-| Later | Linux host sandbox: namespaces plus file interception with prompts at access time and audit (decide O6) · Subagents · containers and devcontainers · remote API and web UI · autonomy (policy, triggers, goal loops) · chat bridge · tuicr and crit · sidebar and diagnostics · Anthropic, OpenAI and Gemini providers · Antigravity ACP · in-process inference · native app · images · stretch goals: decision models, voice | |
+| Later | Linux host sandbox: namespaces plus file interception with prompts at access time and audit (decide O6) · Subagents (decide O8) · containers and devcontainers · remote API and web UI · autonomy (policy, triggers, goal loops) · chat bridge · tuicr and crit · sidebar and diagnostics · Anthropic, OpenAI and Gemini providers · Antigravity ACP · in-process inference · native app · images · stretch goals: decision models, voice | |
 
 ## Risks
 
