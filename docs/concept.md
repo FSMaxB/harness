@@ -42,6 +42,10 @@ that Pi becomes the fallback.
 | R16 | Built incrementally from a small working base. |
 | R17 | Ideally distributed as a single executable. |
 | R18 | Runs on Linux and macOS. |
+| R19 | No cross-platform GUI framework. Every frontend implements a pre-defined set of UI elements itself. Only the data model is shared. |
+| R20 | Image support: images in user messages and in tool results. |
+| R21 | Stretch goal: decision models (such as Jev) for auto mode, routing and decisions on demand. |
+| R22 | Stretch goal: voice in and voice out, for a spoken conversation with a session. |
 
 ## Principles
 
@@ -55,7 +59,8 @@ that Pi becomes the fallback.
 3. **Bridged harnesses own their transcript.** `h` mirrors it and does not
    fight it.
 4. **One protocol, many clients.** The TUI, web UI, chat bridge and native
-   app all use the same client protocol.
+   app all use the same client protocol. They share its data model, not
+   UI code.
 5. **Functional core, imperative shell.** Session replay, policy decisions
    and prompt assembly are pure. Providers, sandbox, file interception,
    sockets and processes form the shell.
@@ -337,6 +342,13 @@ enum ExecutionEnvironment {
 
 ### Clients and UI
 
+- **Shared data model, bespoke frontends (R19):** there is no
+  cross-platform GUI framework. The client protocol defines a fixed set
+  of UI elements as data, for example transcript, prompt, picker, sidebar
+  section and footer item. Each frontend implements these elements
+  itself, in the way that suits its platform, and may leave out elements
+  it cannot show. Modules contribute widgets as data built from these
+  elements, so a module widget needs no frontend-specific code.
 - **TUI:** a full-screen app on the alternate screen, with panes and
   overlays, switchable layouts, module-provided widgets (sidebar, footer
   items, pickers) and clickable elements. A likely library is ratatui;
@@ -358,6 +370,41 @@ enum ExecutionEnvironment {
 - **Triggered sessions:** cron, webhooks and GitHub events start sessions.
 - **Goal loops:** the harness re-prompts until a check passes (tests pass,
   plan steps done).
+
+### Images (R20)
+
+- Images can appear in user messages (pasted or attached) and in tool
+  results (read on an image file).
+- Each frontend shows them as its platform allows (R19).
+- This comes after switch-over.
+
+### Decision models (R21, stretch goal)
+
+A decision model such as
+[Jev](https://www.langchain.com/blog/building-a-harness-with-jev) does not
+generate text. It reads a state and one question with fixed options, and
+returns a probability for each option. Three uses:
+
+- **Auto mode:** the decision model answers permission prompts with
+  allow, deny or "ask the user". Fixed policy rules still run first:
+  secret paths stay denied and the unsandboxed escape hatch still needs
+  confirmation. Below a confidence threshold the prompt goes to the user,
+  or to the session's policy when nobody is attached.
+- **Routing:** it picks the model or thinking level for a task, for
+  example for a subagent.
+- **On demand:** a capability lets the model put a question with options
+  to the decision model.
+
+Every decision is a log entry, with its options and probabilities.
+
+### Voice (R22, stretch goal)
+
+- **Voice in:** dictation into the input.
+- **Voice out:** replies are spoken, so a session can be driven as a
+  hands-free conversation.
+- The session and the protocol stay text. Where recognition and synthesis
+  run is open: in the frontend, or in the daemon next to in-process
+  inference (R12).
 
 ### Extensibility (R13)
 
@@ -416,6 +463,7 @@ later.
 - codemode
 - Input niceties: @-file completion, prompt history, footer pickers and
   pause
+- Images in user messages and in tool results
 
 ## Open decisions
 
@@ -498,7 +546,7 @@ a proposal. Revise it as you go.
 | M4 | Host sandbox on macOS: Seatbelt plus path rules and grants; network allowlist and secret proxy | R6 (host, macOS) |
 | M5 | Capability toggling (decide O1), plan and explore modes, web tools | R3 |
 | M6 | OpenAI-compatible local provider at parity with the bridge (capabilities, modes), tree branching | R1 (tree), R11. **Switch-over.** |
-| Later | Linux host sandbox: namespaces plus file interception with prompts at access time and audit (decide O6) · Subagents · containers and devcontainers · remote API and web UI · autonomy (policy, triggers, goal loops) · chat bridge · tuicr and crit · sidebar and diagnostics · Anthropic, OpenAI and Gemini providers · Antigravity ACP · in-process inference · native app | |
+| Later | Linux host sandbox: namespaces plus file interception with prompts at access time and audit (decide O6) · Subagents · containers and devcontainers · remote API and web UI · autonomy (policy, triggers, goal loops) · chat bridge · tuicr and crit · sidebar and diagnostics · Anthropic, OpenAI and Gemini providers · Antigravity ACP · in-process inference · native app · images · stretch goals: decision models, voice | |
 
 ## Risks
 
