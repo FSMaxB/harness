@@ -29,7 +29,7 @@ that Pi becomes the fallback.
 | R3 | Tools can be enabled and disabled dynamically without cache misses. |
 | R4 | Flexible terminal UI: full-screen with panes and overlays, widgets added by modules, mouse support. |
 | R5 | Locally, one server hosts all sessions and persists them to disk, so they continue after a code change, restart or crash. |
-| R6 | Sandboxing: containers and devcontainers, plus host sandboxing. Linux uses FUSE so every file access can be intercepted. |
+| R6 | Sandboxing: containers and devcontainers, plus host sandboxing. On Linux, file access can be intercepted and prompted for at access time. |
 | R7 | Very few built-in tools. |
 | R8 | Sessions can be controlled remotely over the internet. |
 | R9 | Sessions can run autonomously. |
@@ -37,7 +37,7 @@ that Pi becomes the fallback.
 | R11 | Multiple API providers. |
 | R12 | Optional in-process LLM inference, so LM Studio is not needed. |
 | R13 | Extensible by recompiling. No stable extension API. |
-| R14 | Fast startup. |
+| R14 | Fast startup: a client attaches to a running daemon in under 50 ms, measured from process start to first frame. A cold start that includes the daemon takes under 300 ms. |
 | R15 | Google subscription models through Antigravity. |
 | R16 | Built incrementally from a small working base. |
 | R17 | Ideally distributed as a single executable. |
@@ -57,8 +57,8 @@ that Pi becomes the fallback.
 4. **One protocol, many clients.** The TUI, web UI, chat bridge and native
    app all use the same client protocol.
 5. **Functional core, imperative shell.** Session replay, policy decisions
-   and prompt assembly are pure. Providers, sandbox, FUSE, sockets and
-   processes form the shell.
+   and prompt assembly are pure. Providers, sandbox, file interception,
+   sockets and processes form the shell.
 
 ## Architecture
 
@@ -110,12 +110,21 @@ flowchart LR
   recorded as interrupted and can be resumed. Bridged sessions resume
   through the bridged harness's own resume. Worker processes that outlive
   the daemon are a possible later upgrade.
+- Until then, tool processes die with the daemon, so a command cannot
+  keep changing the working tree after its turn was recorded as
+  interrupted. On Linux this is a process group plus a parent-death
+  signal. On macOS a small supervisor kills the group when its pipe to the
+  daemon closes. On recovery the daemon kills any leftovers before it
+  marks their turn as interrupted.
 
 ### Session
 
 - Append-only. Every entry has an id and a parent id, which forms a tree,
   as in Pi. Branch heads are derived, not stored separately.
 - Each entry is written durably before it takes effect (fsync per entry).
+  File-access audit entries are the exception: they are appended without
+  their own fsync and become durable with the result entry of the tool
+  call that caused them.
 - Subagents are child sessions in the same daemon, linked to their parent.
   They inherit the parent's mode and permission policy, and they can be
   attached and inspected like any other session, for example in their own
@@ -125,9 +134,17 @@ flowchart LR
 - Bridged sessions are **mirrors**: the bridged harness's transcript is
   authoritative. `h` records its events plus a mapping between entries and
   the bridged session's ids. Navigating the tree in a bridged session uses
-  the harness's own resume-at or fork. Switching a session to another
-  provider is a one-time transcript conversion, and that cache miss is
-  accepted.
+  the harness's own resume-at or fork.
+- The bridged harness has already acted when `h` sees an event, so a
+  crash can leave the two transcripts disagreeing. On resume the last
+  entry that both sides have wins: `h` resumes the harness at that entry
+  with resume-at. A tail that only one side has is abandoned. In `h`'s
+  log it stays as a branch that is no longer the head. Recovery does not
+  read the harness's session file.
+- Switching a session to another provider works in both directions and is
+  a one-time transcript conversion. That cache miss is accepted. Switching
+  from an owned transcript into a bridge means `h` writes the bridged
+  harness's session file, which ties `h` to that file format.
 - Storage format is open (see [O2](#o2-session-storage-jsonl-or-sqlite)).
 
 Sketch of the entry type. This is illustrative, not final:
@@ -181,8 +198,20 @@ Antigravity, in-process inference.
   server that exposes `h`'s tools (bash, read, write, edit). Execution
   therefore always goes through `h`'s sandbox, permission policy and
   execution environment, and every call is mirrored into the log.
-- The system prompt is entirely `h`'s own: AGENTS.md, the skills list and
-  `h` conventions. Claude Code's preset prompt is not used.
+- `h` supplies the system prompt: AGENTS.md, the skills list and `h`
+  conventions. Claude Code's preset prompt is not used.
+- Claude Code still assembles the request, so principle 2 only holds if
+  its additions are stable. M0 pins them and lists what remains:
+  - Claude Code loads no instruction files itself, because `h` already
+    does.
+  - Auto-compaction is off.
+  - The tool-search mode is fixed.
+
+  `h` cannot see the request, so cache-debug for a bridged session reads
+  the usage counters only.
+- **State changes** (mode, capabilities) are queued and attached to the
+  next user message or the next tool result, whichever comes first. A
+  standalone message would start a model turn of its own.
 - **Aborting without losing the cache:**
   - The pending MCP tool call gets a real result: "aborted by user", with
     any partial output.
@@ -191,6 +220,14 @@ Antigravity, in-process inference.
   - The process is only killed if it does not respond.
   - Siblings of a parallel batch that already finished keep their real
     results. Only the unfinished ones are marked as aborted.
+  - The cache counts as kept when the first request after the abort
+    reports `cache_read_input_tokens` that cover the prefix before the
+    aborted turn.
+  - The order of the first two steps is open: result first or interrupt
+    first. M0's first experiment tries both, and this document then
+    records the winner.
+  - The same criterion applies to an abort while the model streams, with
+    no tool call pending.
 - **User input queued while a turn runs** is delivered as Claude Code's
   next streamed input and is never dropped.
 - Lessons from the Pi bridge (`~/config/pi/extensions/claude-bridge`). It
@@ -212,7 +249,8 @@ Antigravity, in-process inference.
 - Facts checked 2026-12-03:
   - The `agy` CLI has a headless mode (`-p`, `--output-format stream-json`).
   - Google ships an `antigravity-acp` binary that speaks ACP.
-  - A Google reply on the AI developers forum (2026-11-11) says running the
+  - A [Google reply on the AI developers forum](https://discuss.ai.google.dev/t/tos-clarification-dsh-antigravity-acp/199574/2)
+    (2026-11-11) says running the
     **unmodified `antigravity-acp` binary with its own browser OAuth, in an
     ACP-compatible editor, for single-user interactive coding** is
     supported.
@@ -241,9 +279,9 @@ Antigravity, in-process inference.
   message plus enforcement at call time. How the extras are exposed is
   open (see [O1](#o1-exposing-extra-capabilities)).
 - File access detection (for example, which skills were read) should not
-  depend on the tool. The FUSE audit on Linux sees accesses made through
-  bash too. On macOS, detection is limited to the read tool and parsed
-  commands.
+  depend on the tool. File interception on Linux (see
+  [O6](#o6-linux-file-interception)) sees accesses made through bash too.
+  On macOS, detection is limited to the read tool and parsed commands.
 
 ### Sandbox and execution environments
 
@@ -260,15 +298,16 @@ enum ExecutionEnvironment {
 - **Only tool execution** runs inside the environment. The daemon, model
   calls and credentials stay on the host.
 - **Linux host:** user, mount and network namespaces plus seccomp. The
-  sandboxed process sees the filesystem through a FUSE layer served by the
-  daemon. It serves two goals:
+  daemon intercepts file access by the sandboxed process. That serves two
+  goals:
   - **Prompt at access time.** A syscall on an unknown path blocks until
     the user allows or denies it, so there is no deny, prompt and rerun
     cycle.
   - **Full audit.** Every access can become a log entry.
 
-  Known-allowed paths take the fast path (FUSE passthrough where the
-  kernel supports it).
+  The mechanism is open (see [O6](#o6-linux-file-interception)).
+  Known-allowed paths need a fast path that does not go through the
+  daemon.
 - **macOS host:** a Seatbelt profile generated from path rules. Violations
   produce a prompt and then a rerun, as Pi's sandbox does today. Prompting
   at access time is not a goal on macOS.
@@ -395,6 +434,9 @@ without the tool schema list changing?
 A hybrid is plausible: native deferral where it exists, and one fallback
 everywhere else.
 
+Until M5 decides this, the `question` capability from M3 uses the last
+option provisionally: it is declared as a tool from session start.
+
 ### O2: Session storage, JSONL or SQLite
 
 The author leans towards JSONL.
@@ -427,6 +469,21 @@ It will be a WebSocket or HTTP API. Still open:
 
 `h` is a placeholder.
 
+### O6: Linux file interception
+
+How does the daemon intercept file access on a Linux host, so it can
+prompt at access time and audit (R6)?
+
+| Option | For | Against |
+| --- | --- | --- |
+| **FUSE over unknown paths**, allowed paths bind-mounted | Any syscall on an unknown path blocks until answered. Allowed paths have no per-access cost. | Audit covers only the paths behind FUSE. Deadlocks if the daemon touches the FUSE view while a prompt blocks. FUSE passthrough is no general fast path: it [needs `CAP_SYS_ADMIN` and covers only read, write, splice and mmap](https://docs.kernel.org/filesystems/fuse/fuse-passthrough.html), so lookup, getattr and readdir still reach the daemon. |
+| **seccomp user notification** on the open family; the daemon opens the file and injects the descriptor | No filesystem layer. Prompts at access time. Sees every intercepted syscall. | A round trip to the daemon per intercepted call. Every path-taking syscall needs its own handling. The path argument cannot be trusted after the check, which is why the daemon has to open the file itself. |
+| **Landlock plus prompt and rerun** | Simplest. Same model as macOS. No cost on allowed paths. | No prompt at access time and no bash-level audit. |
+
+Full audit and a fast path exclude each other on the same path, so the
+choice also decides how much is audited. Decide when the Linux sandbox
+milestone arrives.
+
 ## Milestones
 
 Each milestone ends with something usable. The order up to switch-over is
@@ -434,14 +491,14 @@ a proposal. Revise it as you go.
 
 | # | Milestone | Proves |
 | --- | --- | --- |
-| M0 | Single process: CC bridge in mirror mode, linear append-only log, own system prompt, bash, read, write and edit through MCP (unsandboxed), line-mode client | Mirror log, aborting mid-tool without losing the cache, resuming after a crash, ids of parallel calls |
-| M1 | Daemon plus client protocol over a unix socket, multiple sessions, restart resumes, Zellij pane opening, cache-debug | R5, R10, R14 |
+| M0 | Single process: CC bridge in mirror mode with pinned CC settings, linear append-only log, own system prompt, bash, read, write and edit through MCP (unsandboxed), line-mode client | Mirror log, aborting mid-tool without losing the cache (measured in cache-read tokens, abort order decided), resuming after a crash, ids of parallel calls |
+| M1 | Daemon plus client protocol over a unix socket, multiple sessions, restart resumes, Zellij pane opening, cache-debug, a minimal OpenAI-compatible provider (owned transcript, text and the four tools) | R5, R10, R14, one session core for both transcript modes |
 | M2 | Full-screen TUI: layouts, module widgets, mouse | R4 |
-| M3 | Skills and AGENTS.md, session name, notifications, the question capability, the module hook trait | Config compatibility, R13 |
-| M4 | Host sandbox: macOS Seatbelt plus path rules and grants; Linux namespaces plus FUSE with prompts at access time and audit; network allowlist and secret proxy | R6 (host) |
+| M3 | Skills and AGENTS.md, session name, notifications, the question capability (an always-declared tool, provisional until O1), the module hook trait | Config compatibility, R13 |
+| M4 | Host sandbox on macOS: Seatbelt plus path rules and grants; network allowlist and secret proxy | R6 (host, macOS) |
 | M5 | Capability toggling (decide O1), plan and explore modes, web tools | R3 |
-| M6 | OpenAI-compatible local provider (owned transcript), tree branching | R1 (tree), R11. **Switch-over.** |
-| Later | Subagents · containers and devcontainers · remote API and web UI · autonomy (policy, triggers, goal loops) · chat bridge · tuicr and crit · sidebar and diagnostics · Anthropic, OpenAI and Gemini providers · Antigravity ACP · in-process inference · native app | |
+| M6 | OpenAI-compatible local provider at parity with the bridge (capabilities, modes), tree branching | R1 (tree), R11. **Switch-over.** |
+| Later | Linux host sandbox: namespaces plus file interception with prompts at access time and audit (decide O6) · Subagents · containers and devcontainers · remote API and web UI · autonomy (policy, triggers, goal loops) · chat bridge · tuicr and crit · sidebar and diagnostics · Anthropic, OpenAI and Gemini providers · Antigravity ACP · in-process inference · native app | |
 
 ## Risks
 
@@ -450,10 +507,10 @@ a proposal. Revise it as you go.
 - **Own system prompt on the Claude subscription:** verify that Claude Code
   accepts a full system prompt replacement under subscription auth, and
   that the model behaves well without CC's preset.
-- **FUSE cost:** latency on hot paths (builds, `node_modules`), and
-  deadlocks if the daemon itself touches the FUSE view while a prompt
-  blocks. This needs a passthrough fast path and strict separation of
-  daemon I/O.
+- **Cost of file interception on Linux** (O6): latency on hot paths
+  (builds, `node_modules`). With FUSE there are also deadlocks if the
+  daemon itself touches the FUSE view while a prompt blocks. This needs a
+  fast path for allowed paths and strict separation of daemon I/O.
 - **Antigravity ToS:** the account is at risk. Unmodified binary,
   interactive use and no credential access only.
 - **Weaker sandbox on macOS:** no prompt at access time and no bash-level
