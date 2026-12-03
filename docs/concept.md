@@ -44,7 +44,7 @@ that Pi becomes the fallback.
 | R18 | Runs on Linux and macOS. |
 | R19 | No cross-platform GUI framework. Every frontend implements a pre-defined set of UI elements itself. Only the data model is shared. |
 | R20 | Image support: images in user messages and in tool results. |
-| R21 | Stretch goal: decision models (such as Jev) for auto mode, routing and decisions on demand. |
+| R21 | Stretch goal: decision models (such as Jev) for auto-permissions, routing and decisions on demand. |
 | R22 | Stretch goal: voice in and voice out, for a spoken conversation with a session. |
 | R23 | Mermaid diagrams in model output are drawn in the terminal. |
 | R24 | Modes (execute, plan, explore) are defined as data: allowed tools, sandbox restrictions and a prompt. The core has no logic for a specific mode. |
@@ -486,7 +486,7 @@ A decision model such as
 generate text. It reads a state and one question with fixed options, and
 returns a probability for each option. Three uses:
 
-- **Auto mode:** the decision model answers permission prompts with
+- **Auto-permissions:** the decision model answers permission prompts with
   allow, deny or "ask the user". Fixed policy rules still run first:
   secret paths stay denied and the unsandboxed escape hatch still needs
   confirmation. Below a confidence threshold the prompt goes to the user,
