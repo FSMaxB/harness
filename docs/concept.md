@@ -46,6 +46,7 @@ that Pi becomes the fallback.
 | R20 | Image support: images in user messages and in tool results. |
 | R21 | Stretch goal: decision models (such as Jev) for auto mode, routing and decisions on demand. |
 | R22 | Stretch goal: voice in and voice out, for a spoken conversation with a session. |
+| R23 | Mermaid diagrams in model output are drawn in the terminal. |
 
 ## Principles
 
@@ -371,6 +372,32 @@ enum ExecutionEnvironment {
 - **Goal loops:** the harness re-prompts until a check passes (tests pass,
   plan steps done).
 
+### Diagrams (R23)
+
+- The TUI draws top-level `mermaid` code blocks in assistant output as
+  box-drawing art, as Pi does with the `lovely-mermaid` package. That
+  covers every place where the TUI shows assistant markdown, including
+  summaries. Thinking is not drawn.
+- The log and the protocol carry the markdown source only. Each frontend
+  draws the diagram as its platform allows (R19): the TUI as box-drawing
+  art, the web UI with mermaid.js.
+- The client draws, not the daemon, because the result depends on the
+  width of the pane. The renderer is a pure function from source and
+  width to styled text (principle 5).
+- The `interactive-mermaid` skill must work unchanged. It fixes the
+  behavior the model relies on:
+  - the nine diagram types: flowchart, sequence, state, class, ER,
+    gitGraph, timeline, mindmap and pie,
+  - a diagram that is wider than the message area is shown as source,
+  - a diagram with a parse warning is shown as source, but only once the
+    message is complete. While it streams, the TUI draws what it has,
+  - `click` and `link` targets become clickable labels,
+  - `classDef` colors are painted.
+- A setting turns the drawing off.
+- The renderer is Rust code compiled into the binary (R17). It is not on
+  the startup path (R14). Which renderer is open (see
+  [O7](#o7-mermaid-renderer)).
+
 ### Images (R20)
 
 - Images can appear in user messages (pasted or attached) and in tool
@@ -447,6 +474,8 @@ later.
 - Plan mode and explore mode: read-only modes via mode-state messages,
   `plan_path`, `submit_plan` and the fresh-session handoff
 - The `question` tool
+- Mermaid diagrams drawn in the transcript, with the `interactive-mermaid`
+  skill unchanged
 - Session name and "waiting for input" notifications
 - Web tools: search and fetch
 
@@ -532,6 +561,26 @@ Full audit and a fast path exclude each other on the same path, so the
 choice also decides how much is audited. Decide when the Linux sandbox
 milestone arrives.
 
+### O7: Mermaid renderer
+
+Which Rust renderer draws the diagrams (R23)? Pi's `lovely-mermaid` is
+TypeScript, so it cannot be compiled in. Its README (checked 2026-12-03)
+says it began as a byte-faithful port of the Rust renderer in the Grok
+CLI
+([xai-org/grok-build](https://github.com/xai-org/grok-build),
+`crates/codegen/xai-grok-markdown/src/mermaid.rs`, Apache-2.0) and has
+since diverged: lenient parsing built for streaming, color spans, author
+classes and grapheme-correct width.
+
+| Option | For | Against |
+| --- | --- | --- |
+| **Vendor the Grok CLI renderer** and add what is missing | Already Rust, with the layout that `lovely-mermaid` descends from, so output stays close to Pi's | The additions of `lovely-mermaid` have to be ported back. Its coverage of the nine types is unchecked. |
+| **Port `lovely-mermaid` to Rust** | Same behavior as Pi, so the skill's measured widths and failure rules stay true | The largest amount of work. The port has to follow upstream by hand. |
+| **An existing crate** (for example `mermaid-text`, `mmdflux`) | No renderer to maintain | Different layout and type coverage, so the skill's rules no longer match. No candidate has been evaluated. |
+
+Decide in M2. The check is the skill: its rules have to hold for the
+chosen renderer.
+
 ## Milestones
 
 Each milestone ends with something usable. The order up to switch-over is
@@ -541,7 +590,7 @@ a proposal. Revise it as you go.
 | --- | --- | --- |
 | M0 | Single process: CC bridge in mirror mode with pinned CC settings, linear append-only log, own system prompt, bash, read, write and edit through MCP (unsandboxed), line-mode client | Mirror log, aborting mid-tool without losing the cache (measured in cache-read tokens, abort order decided), resuming after a crash, ids of parallel calls |
 | M1 | Daemon plus client protocol over a unix socket, multiple sessions, restart resumes, Zellij pane opening, cache-debug, a minimal OpenAI-compatible provider (owned transcript, text and the four tools) | R5, R10, R14, one session core for both transcript modes |
-| M2 | Full-screen TUI: layouts, module widgets, mouse | R4 |
+| M2 | Full-screen TUI: layouts, module widgets, mouse, mermaid diagrams in the transcript (decide O7) | R4, R23 |
 | M3 | Skills and AGENTS.md, session name, notifications, the question capability (an always-declared tool, provisional until O1), the module hook trait | Config compatibility, R13 |
 | M4 | Host sandbox on macOS: Seatbelt plus path rules and grants; network allowlist and secret proxy | R6 (host, macOS) |
 | M5 | Capability toggling (decide O1), plan and explore modes, web tools | R3 |
