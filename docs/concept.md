@@ -1,6 +1,7 @@
 # `h`: a personal AI harness in Rust
 
-Concept and requirements, distilled from a grilling session on 2026-12-03.
+Concept and requirements, distilled from grilling sessions on 2026-12-03 and
+2026-12-07.
 `h` is a placeholder name. This document records decisions and open
 questions. It is not a stable spec: the harness only has to work for its
 author.
@@ -10,10 +11,11 @@ author.
 Replace the current setup, Pi plus about 26 custom TypeScript extensions
 (`~/config/pi/extensions`), with a harness in Rust that:
 
-- runs every session in one local server and survives restarts and crashes,
+- runs every session of a machine in one local server and survives restarts and crashes,
 - bridges third-party harnesses (Claude Code first) without losing the prompt cache,
 - sandboxes tool execution on the host and in containers,
 - can be controlled remotely and can run unattended,
+- lets sessions supervise other sessions, on any connected machine,
 - starts fast and ships as one executable for Linux and macOS.
 
 The replacement is gradual. Pi stays the daily driver until `h` covers the
@@ -48,6 +50,8 @@ that Pi becomes the fallback.
 | R22 | Stretch goal: voice in and voice out, for a spoken conversation with a session. |
 | R23 | Mermaid diagrams in model output are drawn in the terminal. |
 | R24 | Modes (execute, plan, explore) are defined as data: allowed tools, sandbox restrictions and a prompt. The core has no logic for a specific mode. |
+| R25 | Sessions can control other sessions through tool calls: create, list, inspect, wait for a turn to end, subscribe, answer questions, send messages and interrupt. A supervising session can look after other sessions. |
+| R26 | There can be several daemons, one per machine that runs sessions. A relay connects them, so clients and session control reach every daemon. |
 
 ## Principles
 
@@ -94,7 +98,12 @@ flowchart LR
     host[Host sandbox]
     container[Container / devcontainer]
   end
-  clients -- unix socket / WS --> sessions
+  relay[Relay]
+  others[Other daemons]
+  clients -- unix socket --> sessions
+  clients -- WS --> relay
+  daemon -- dials out --> relay
+  others -- dial out --> relay
   sessions --> log
   sessions --> providers
   cc -- MCP --> mcp
@@ -124,6 +133,35 @@ flowchart LR
   daemon closes. On recovery the daemon kills any leftovers before it
   marks their turn as interrupted.
 
+### Multiple daemons (R26)
+
+- There is one daemon per machine that runs sessions, for example a
+  laptop, a home server and a cloud machine. The daemons are peers.
+- A session lives on exactly one daemon. That daemon runs its model
+  calls, its bridge process, its tools and its log. Credentials stay on
+  the machine that uses them.
+- Containers and devcontainers stay execution environments of their
+  host's daemon. They do not run a daemon of their own.
+- Session ids are global: a daemon id plus an id that is unique on that
+  daemon. The daemon id is random, generated on the first start and
+  stored in the data directory. M0 already writes ids in this form, so
+  connecting daemons later changes no ids.
+- Every daemon dials out to one self-hosted **relay**. Daemons dial out,
+  so this works behind NAT. The relay routes traffic between daemons and
+  remote clients and authenticates both. It stores no session state. Auth and how much the
+  relay may see are open (see [O4](#o4-remote-auth-and-relay-trust)).
+- Local clients still connect to their own daemon over the unix socket.
+  They reach sessions on other daemons through their own daemon, which
+  forwards over its relay connection. A local client therefore keeps one
+  connection and needs no relay credentials.
+- A daemon works without the relay. Its clients then list only its own
+  sessions. Remote clients, the session list across daemons and session
+  control across daemons need the relay.
+- The session list in a client spans all connected daemons.
+- Sessions do not move between daemons. To continue on another machine,
+  use the "fresh session from summary or plan" handoff into a new session
+  on the other daemon.
+
 ### Session
 
 - Append-only. Every entry has an id and a parent id, which forms a tree,
@@ -136,7 +174,8 @@ flowchart LR
   They inherit the parent's permission policy. The parent's mode at the
   moment a child starts bounds the child for as long as it runs (see
   [Modes](#modes-r24)). They can be attached and inspected like any other
-  session, for example in their own Zellij pane.
+  session, for example in their own Zellij pane. Session control can
+  start children as well (see [Session control](#session-control-r25)).
 - No automatic compaction. Instead there is a manual `/compact` and a
   "fresh session from summary or plan" handoff (the Pi plan handoff).
 - Bridged sessions are **mirrors**: the bridged harness's transcript is
@@ -166,17 +205,32 @@ struct Entry {
 }
 
 enum EntryKind {
-    UserMessage(UserMessage),
+    UserMessage { author: Author, message: UserMessage },
     AssistantMessage(AssistantMessage),
     ToolCall(ToolCall),
-    ToolResult(ToolResult),
+    /// The author is the harness for an executed tool, and whoever
+    /// answered for a question.
+    ToolResult { author: Author, result: ToolResult },
     TurnInterrupted(Interruption),
     ModeChanged { mode: Mode, message: String },
     CapabilitiesChanged(CapabilitySet),
-    GrantRecorded(Grant),
+    GrantRecorded { author: Author, grant: Grant },
     FileAccessed(FileAccess),
+    Subscribed(SessionId),
+    Unsubscribed(SessionId),
     BridgeEvent(BridgeEvent),
     Module { module: ModuleId, payload: serde_json::Value },
+}
+
+/// Who wrote an input or made a decision. The model is never an author:
+/// the kinds it produces fix their author. Only the log records it, so
+/// input from a supervising session reaches the model as an ordinary
+/// user message.
+enum Author {
+    User(ClientId),
+    Session(SessionId),
+    Trigger(TriggerId),
+    Harness,
 }
 ```
 
@@ -282,9 +336,9 @@ Antigravity, in-process inference.
 - The model sees four tools: **bash, read, write, edit**. Their schemas
   are fixed for the life of a session.
 - Extra capabilities (question, web search and fetch, plan tools, session
-  name, subagent, tuicr, crit, and others) are toggled per mode or session
-  without changing the tool schema list. A toggle is an appended hidden
-  message plus enforcement at call time. How the extras are exposed is
+  name, subagent, session control, tuicr, crit, and others) are toggled
+  per mode and session without changing the tool schema list. A toggle
+  is an appended hidden message plus enforcement at call time. How the extras are exposed is
   open (see [O1](#o1-exposing-extra-capabilities)).
 - File access detection (for example, which skills were read) should not
   depend on the tool. File interception on Linux (see
@@ -412,8 +466,15 @@ enum ExecutionEnvironment {
 - With no client attached, `h` sends a notification (desktop, phone,
   chat).
 - In autonomous sessions, a per-session policy decides what happens
-  instead: queue the prompt for a remote answer, wait with a timeout, or
-  deny automatically. An unattended session never blocks indefinitely.
+  instead: queue the prompt for a remote answer, delegate it to a
+  supervising session, wait with a timeout, or deny automatically. An unattended session never blocks indefinitely.
+- A supervising session can answer questions like an attached client,
+  and permission prompts only when the session's policy delegates them
+  (see [Session control](#session-control-r25)). The first answer wins
+  here too, and attached clients show who answered.
+- A supervising session does not count as attached for notifications.
+  With no client attached, `h` notifies the user even when a supervisor
+  may answer.
 
 ### Clients and UI
 
@@ -431,9 +492,11 @@ enum ExecutionEnvironment {
 - **Zellij:** one TUI client per pane or tab. `h` opens panes with `zellij
   action`. The session list is a small picker client. There is no Zellij
   plugin.
-- **Remote:** a WebSocket or HTTP API on the daemon. Transport and auth
-  are open (see [O4](#o4-remote-transport-and-auth)). Clients, in order:
-  1. a web UI served by the daemon (phone browser),
+- **Remote:** a WebSocket or HTTP API on the daemon, reached through the
+  relay (see [Multiple daemons](#multiple-daemons-r26)). Auth and relay
+  trust are open (see [O4](#o4-remote-auth-and-relay-trust)). Clients, in
+  order:
+  1. a web UI, served by the relay or by a daemon (phone browser),
   2. the laptop TUI connecting remotely,
   3. a chat bridge (Telegram, Signal, Matrix),
   4. a native mobile app.
@@ -445,6 +508,69 @@ enum ExecutionEnvironment {
 - **Triggered sessions:** cron, webhooks and GitHub events start sessions.
 - **Goal loops:** the harness re-prompts until a check passes (tests pass,
   plan steps done).
+- **Budgets:** per-session limits on turns, tokens and wall time stop
+  runaway loops, including chains of supervisor wake-ups. A created
+  session draws on its creator's budget. Hitting a limit notifies the
+  user.
+
+### Session control (R25)
+
+- A session can control other sessions through tool calls. A supervising
+  session can then look after others: watch them, answer their questions,
+  keep them going and start new ones.
+- The tools form four capabilities, toggled per mode and session like
+  every other extra (see [Tools and capabilities](#tools-and-capabilities)):
+  - **observe:** list sessions, inspect a session (status, pending
+    questions and delegated permission prompts, recent entries), wait
+    for an event, subscribe and unsubscribe.
+  - **steer:** send a message, answer a question or a delegated
+    permission prompt, interrupt a turn.
+  - **create child:** start a child session. It is bounded by its
+    creator's limits, like a subagent (see [Modes](#modes-r24)).
+  - **create independent:** start an ordinary top-level session with a
+    mode of its own.
+
+  Changing another session's mode and archiving a session are left out
+  for now.
+- The plan and explore modes leave out steer and create independent.
+  Both would let a read-only session cause writes in another session.
+  create child stays safe in every mode, because the child is bounded by
+  its creator.
+- The subagent capability stays separate. It is the short path: start a
+  child, wait, return its final message. The create child capability
+  starts children too, for long-running work that a supervisor steers.
+- A child stays on its creator's daemon, so the two layers of limits never
+  cross machines. An independent session can be created on any daemon,
+  subject to [O9](#o9-permissions-for-remote-session-control).
+- **Events** are what a supervisor waits for: a watched session ends a
+  turn (also when the turn is interrupted), asks a question or raises a
+  delegated permission prompt.
+- **Waiting** works in two ways:
+  - `wait` blocks the tool call until the next event, up to a short
+    timeout.
+  - For longer waits the supervisor subscribes and ends its turn. A long
+    blocking call has no advantage: it holds the turn open, and the
+    prompt cache expires during the wait. An event is appended to the
+    supervisor's session as a message, which starts a new turn. During a
+    running turn it is queued like user input.
+  - Subscriptions are entries in the supervisor's log, so replay restores
+    them after a restart. Each wake-up message records the watched
+    session's last entry id, so replay also restores how far events were
+    delivered. Events missed while a daemon was down or unreachable
+    arrive as one catch-up message.
+- **Author:** input from a supervisor is recorded in the supervised
+  session's log with the supervising session as its author. The supervised
+  model sees an ordinary user message.
+- **Prompts:** a supervisor answers questions like any attached client.
+  It answers permission prompts only when the supervised session's policy
+  delegates them. Fixed policy rules still run first, and the unsandboxed
+  escape hatch always needs a human.
+- **Other daemons:** session control reaches sessions on other daemons
+  through the relay, but needs additional permissions. Which ones is open
+  (see [O9](#o9-permissions-for-remote-session-control)).
+- **Loops:** wake-ups can chain, and supervisors can supervise
+  supervisors. There are no structural limits. Budgets stop runaway loops
+  (see [Autonomy](#autonomy-r9)).
 
 ### Diagrams (R23)
 
@@ -608,13 +734,18 @@ Put the store behind a trait so the decision can wait until after M0.
 
 The Bridge trait hides this choice. M0 can start with either.
 
-### O4: Remote transport and auth
+### O4: Remote auth and relay trust
 
-It will be a WebSocket or HTTP API. Still open:
+It will be a WebSocket or HTTP API, reached through a self-hosted relay
+that every daemon dials out to (see
+[Multiple daemons](#multiple-daemons-r26)). Still open:
 
-- reachability: a tailnet (Tailscale or WireGuard), a self-hosted relay
-  that the daemon dials out to, or exposing the daemon directly,
-- authentication: tailnet identity, a daemon token, or per-device keys.
+- authentication of daemons and clients at the relay: per-device keys or
+  a token,
+- how much the relay sees: a trusted relay that terminates TLS and sees
+  plaintext, or end-to-end encryption between devices, where the relay
+  only forwards ciphertext. End-to-end encryption is safer on a rented
+  server, but the web UI then needs keys in the browser.
 
 ### O5: Name
 
@@ -677,6 +808,20 @@ Decide when the subagent milestone arrives. Until then M5 keeps
 capabilities and sandbox restrictions in one `Limits` value, which every
 option can use.
 
+### O9: Permissions for remote session control
+
+Controlling a session on another daemon needs more than the session
+control capabilities (R25). What else?
+
+| Option | For | Against |
+| --- | --- | --- |
+| **A grant per target daemon**: the first call that targets daemon B raises a permission prompt, answered with once, session or always | Reuses the grant model | Decided on the supervisor's side only. Daemon B has no say. |
+| **A separate capability** for remote session control, toggled per mode or session | No prompts | All or nothing across daemons |
+| **Both**: the capability, plus a grant per target daemon | Two independent checks | Most friction |
+| **The target daemon decides**: daemon B lists which daemons or sessions may control its sessions | The machine that runs the controlled session decides | Config on every daemon |
+
+Decide when session control and the relay both exist.
+
 ## Milestones
 
 Each milestone ends with something usable. The order up to switch-over is
@@ -684,14 +829,14 @@ a proposal. Revise it as you go.
 
 | # | Milestone | Proves |
 | --- | --- | --- |
-| M0 | Single process: CC bridge in mirror mode with pinned CC settings, linear append-only log, own system prompt, bash, read, write and edit through MCP (unsandboxed), line-mode client | Mirror log, aborting mid-tool without losing the cache (measured in cache-read tokens, abort order decided), resuming after a crash, ids of parallel calls |
+| M0 | Single process: CC bridge in mirror mode with pinned CC settings, linear append-only log with global session ids, own system prompt, bash, read, write and edit through MCP (unsandboxed), line-mode client | Mirror log, aborting mid-tool without losing the cache (measured in cache-read tokens, abort order decided), resuming after a crash, ids of parallel calls |
 | M1 | Daemon plus client protocol over a unix socket, multiple sessions, restart resumes, Zellij pane opening, cache-debug, a minimal OpenAI-compatible provider (owned transcript, text and the four tools) | R5, R10, R14, one session core for both transcript modes |
 | M2 | Full-screen TUI: layouts, module widgets, mouse, mermaid diagrams in the transcript (decide O7) | R4, R23 |
 | M3 | Skills and AGENTS.md, session name, notifications, the question capability (an always-declared tool, provisional until O1), the module hook trait | Config compatibility, R13 |
 | M4 | Host sandbox on macOS: Seatbelt plus path rules and grants; network allowlist and secret proxy | R6 (host, macOS) |
 | M5 | Capability toggling (decide O1), modes as data (execute, plan, explore), web tools | R3, R24 |
 | M6 | OpenAI-compatible local provider at parity with the bridge (capabilities, modes), tree branching | R1 (tree), R11. **Switch-over.** |
-| Later | Linux host sandbox: namespaces plus file interception with prompts at access time and audit (decide O6) · Subagents (decide O8) · containers and devcontainers · remote API and web UI · autonomy (policy, triggers, goal loops) · chat bridge · tuicr and crit · sidebar and diagnostics · Anthropic, OpenAI and Gemini providers · Antigravity ACP · in-process inference · native app · images · stretch goals: decision models, voice | |
+| Later | Linux host sandbox: namespaces plus file interception with prompts at access time and audit (decide O6) · Subagents (decide O8) · session control for supervising sessions (decide O9) · containers and devcontainers · relay, multiple daemons, remote API and web UI (decide O4) · autonomy (policy, triggers, goal loops, budgets) · chat bridge · tuicr and crit · sidebar and diagnostics · Anthropic, OpenAI and Gemini providers · Antigravity ACP · in-process inference · native app · images · stretch goals: decision models, voice | |
 
 ## Risks
 
@@ -708,5 +853,8 @@ a proposal. Revise it as you go.
   interactive use and no credential access only.
 - **Weaker sandbox on macOS:** no prompt at access time and no bash-level
   file audit.
+- **Supervisor loops:** wake-ups between supervisors and workers can run
+  up token costs unattended. Budgets have to exist before session control
+  is used unattended.
 - **Scope:** the requirement list is large. Keep each milestone shippable
   and resist building later milestones early.
