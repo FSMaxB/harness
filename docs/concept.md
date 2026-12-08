@@ -50,8 +50,9 @@ that Pi becomes the fallback.
 | R22 | Stretch goal: voice in and voice out, for a spoken conversation with a session. |
 | R23 | Mermaid diagrams in model output are drawn in the terminal. |
 | R24 | Modes (execute, plan, explore) are defined as data: allowed tools, sandbox restrictions and a prompt. The core has no logic for a specific mode. |
-| R25 | Sessions can control other sessions through tool calls: create, list, inspect, wait for a turn to end, subscribe, answer questions, send messages and interrupt. A supervising session can look after other sessions. |
+| R25 | Sessions can control other sessions through tool calls: create, list, inspect, wait for a turn to end, subscribe, answer questions, send messages, interrupt, pause and resume. A supervising session can look after other sessions. |
 | R26 | There can be several daemons, one per machine that runs sessions. A relay connects them, so clients and session control reach every daemon. |
+| R27 | Sessions can be paused at once, without waiting for the turn to end, and resumed later, also after a reboot. Open questions stay open. Stopping the daemon pauses every session. |
 
 ## Principles
 
@@ -122,16 +123,20 @@ flowchart LR
 - **Milestone 0 is a single process.** The session core is built as a
   library with a session actor API, so wrapping it in the daemon later
   only adds a transport.
-- On restart the daemon keeps only disk state. Turns that were running are
-  recorded as interrupted and can be resumed. Bridged sessions resume
-  through the bridged harness's own resume. Worker processes that outlive
-  the daemon are a possible later upgrade.
+- On restart the daemon keeps only disk state. A SIGTERM pauses every
+  session before the daemon exits (see
+  [Pause and resume](#pause-and-resume-r27)). After a crash or SIGKILL,
+  turns that were running are recorded as interrupted and can be
+  resumed. Bridged sessions resume through the bridged harness's own
+  resume. Worker processes that outlive the daemon are a possible later
+  upgrade.
 - Until then, tool processes die with the daemon, so a command cannot
   keep changing the working tree after its turn was recorded as
   interrupted. On Linux this is a process group plus a parent-death
   signal. On macOS a small supervisor kills the group when its pipe to the
   daemon closes. On recovery the daemon kills any leftovers before it
-  marks their turn as interrupted.
+  marks their turn as interrupted, or finishes the pause when a `Paused`
+  entry was already written.
 
 ### Multiple daemons (R26)
 
@@ -212,6 +217,11 @@ enum EntryKind {
     /// answered for a question.
     ToolResult { author: Author, result: ToolResult },
     TurnInterrupted(Interruption),
+    /// A pause at the next turn boundary. A later `Paused` or `Resumed`
+    /// settles it.
+    PauseScheduled { author: Author },
+    Paused(PauseCause),
+    Resumed { author: Author },
     ModeChanged { mode: Mode, message: String },
     CapabilitiesChanged(CapabilitySet),
     GrantRecorded { author: Author, grant: Grant },
@@ -231,6 +241,14 @@ enum Author {
     Session(SessionId),
     Trigger(TriggerId),
     Harness,
+}
+
+/// Why a session is paused. Resuming a session also resumes the
+/// children whose cause names it.
+enum PauseCause {
+    /// A user, a supervising session or, after a SIGTERM, the harness.
+    By(Author),
+    WithParent(SessionId),
 }
 ```
 
@@ -475,6 +493,87 @@ enum ExecutionEnvironment {
 - A supervising session does not count as attached for notifications.
   With no client attached, `h` notifies the user even when a supervisor
   may answer.
+- A pause keeps open questions, and prompts that block no process, open
+  until the session resumes (see
+  [Pause and resume](#pause-and-resume-r27)).
+
+### Pause and resume (R27)
+
+- A pause stops a session at once, without waiting for the turn to end,
+  and keeps what is needed to continue it later, also after a reboot.
+  Open questions stay open.
+- There are two variants:
+  - **Pause now** (`/pause`) stops the session as described below.
+  - **Pause at the next boundary** (`/pause next`) lets the running tool
+    batch finish and pauses before the next model request. Nothing is
+    killed. If the turn ends first, the session pauses at the end of the
+    turn. `/resume` cancels it before the boundary, and `/pause` turns it
+    into a pause now. A bridged harness runs its loop itself and sends
+    the next request as soon as it has the results. There the boundary
+    pause interrupts that request, which counts as an aborted reply.
+- Pausing a session pauses its children. Resuming it resumes the children
+  that were paused with it. A child that was paused on its own stays
+  paused.
+- **Pause all** (`h pause --all`) pauses every session on the local
+  daemon, then the daemon exits. A SIGTERM to the daemon does the same,
+  so shutting down or logging out pauses everything without a command.
+  Only a crash or SIGKILL leaves turns interrupted (see
+  [Process model](#process-model)). Sessions on other daemons are not
+  affected.
+- **Pause now, step by step:**
+  1. The `Paused` entry is appended first. If the daemon dies during the
+     next steps, recovery finishes the pause instead of marking the turn
+     as interrupted.
+  2. A streaming reply is aborted with the cache-preserving abort (see
+     [Claude Code bridge](#claude-code-bridge)).
+  3. Running tool calls get a grace period to finish:
+     `pause.grace` (default 30 s) for a pause by command or by a
+     supervisor, `pause.shutdown_grace` (default 3 s) after a SIGTERM,
+     because the OS sends SIGKILL soon after. Calls still running then
+     are killed. Their result says that a pause stopped them after the
+     grace period and contains the partial output. Calls that finished
+     keep their real results.
+  4. A permission prompt that blocks a running process (a file prompt on
+     Linux, a network host prompt) ends with that process. A prompt that
+     blocks nothing, such as the macOS prompt before a rerun, stays open
+     like a question.
+  5. A bridged session's harness process is stopped once it has its
+     results and the interrupt. This happens on every pause, so resume
+     always uses the harness's own resume, as after a restart.
+- **Open questions** stay open across the pause and across restarts.
+  Clients show them while the session is paused. In an owned transcript
+  the tool call stays without a result until it is answered. How a
+  bridged session keeps the call open while its harness process is
+  stopped is open (see
+  [O10](#o10-open-questions-across-a-pause-in-a-bridge)).
+- **A partial reply** is handled by a setting per provider and bridge:
+  - **Redo** (the default): the partial reply is dropped. It stays in the
+    log as a branch that is no longer the head. On resume the step is
+    repeated: an owned transcript sends the same request again, and a
+    bridged session resumes its harness at the entry before the partial
+    reply.
+  - **Continue:** the partial reply is kept, and on resume the model is
+    asked to continue it.
+- **Resuming:** a paused session stays paused, also across restarts,
+  until one of these resumes it:
+  - `/resume` in the session, or `h resume --all`,
+  - a message from a user or a supervising session,
+  - an answer to one of its open questions, from a user or a supervising
+    session.
+
+  Other input, such as supervisor wake-ups and triggers, is queued until
+  the session resumes. Answering a child's question resumes only that
+  child and its children. The session list marks paused sessions.
+- **What the model sees:** the model learns about a pause only when the
+  pause killed a tool call or aborted a reply. On resume, a hidden note
+  with the start and end of the pause is attached to the next input, like
+  a state change. A bridged session whose turn was interrupted needs a
+  message to continue at all, and the note is that message. A pause that
+  killed and aborted nothing is invisible to the model.
+- A supervising session can pause and resume sessions through the steer
+  capability (see [Session control](#session-control-r25)).
+- Paused time does not count against wall-time budgets or prompt
+  timeouts (see [Autonomy](#autonomy-r9)).
 
 ### Clients and UI
 
@@ -511,7 +610,7 @@ enum ExecutionEnvironment {
 - **Budgets:** per-session limits on turns, tokens and wall time stop
   runaway loops, including chains of supervisor wake-ups. A created
   session draws on its creator's budget. Hitting a limit notifies the
-  user.
+  user. Paused time does not count as wall time.
 
 ### Session control (R25)
 
@@ -524,7 +623,8 @@ enum ExecutionEnvironment {
     questions and delegated permission prompts, recent entries), wait
     for an event, subscribe and unsubscribe.
   - **steer:** send a message, answer a question or a delegated
-    permission prompt, interrupt a turn.
+    permission prompt, interrupt a turn, pause and resume a session
+    (see [Pause and resume](#pause-and-resume-r27)).
   - **create child:** start a child session. It is bounded by its
     creator's limits, like a subagent (see [Modes](#modes-r24)).
   - **create independent:** start an ordinary top-level session with a
@@ -543,8 +643,8 @@ enum ExecutionEnvironment {
   cross machines. An independent session can be created on any daemon,
   subject to [O9](#o9-permissions-for-remote-session-control).
 - **Events** are what a supervisor waits for: a watched session ends a
-  turn (also when the turn is interrupted), asks a question or raises a
-  delegated permission prompt.
+  turn (also when the turn is interrupted or paused), asks a question or
+  raises a delegated permission prompt.
 - **Waiting** works in two ways:
   - `wait` blocks the tool call until the next event, up to a short
     timeout.
@@ -674,6 +774,8 @@ later.
 - Plan mode and explore mode: read-only modes via mode-state messages,
   `plan_path`, `submit_plan` and the fresh-session handoff
 - The `question` tool
+- Pause: at once or at the next turn boundary, kept across restarts
+  (see [Pause and resume](#pause-and-resume-r27))
 - Mermaid diagrams drawn in the transcript, with the `interactive-mermaid`
   skill unchanged
 - Session name and "waiting for input" notifications
@@ -690,8 +792,7 @@ later.
   models
 - The i-have-adhd output mode
 - codemode
-- Input niceties: @-file completion, prompt history, footer pickers and
-  pause
+- Input niceties: @-file completion, prompt history and footer pickers
 - Images in user messages and in tool results
 
 ## Open decisions
@@ -822,6 +923,21 @@ control capabilities (R25). What else?
 
 Decide when session control and the relay both exist.
 
+### O10: Open questions across a pause in a bridge
+
+A pause stops a bridged session's harness process (see
+[Pause and resume](#pause-and-resume-r27)). An open question is a pending
+MCP tool call in that process. How does it stay open?
+
+| Option | For | Against |
+| --- | --- | --- |
+| **Placeholder result, answer as a message**: at pause the call gets a result that says the question stays open and the answer comes as a message. After resume the answer is sent as a user message. | Touches no harness file. Every call has a result, which the Pi bridge lessons require for the cache. | The model sees a placeholder and a later message instead of one tool result. |
+| **`h` writes the real result into the harness's session file** before it resumes the harness | The transcript looks as if there had been no pause | `h` edits the harness's file format on every resume with an open question. Provider switches already accept this, but they are rare. |
+
+Decide in M3 by experiment: for each option, check that the cache prefix
+before the question survives, measured in cache-read tokens as for the
+abort.
+
 ## Milestones
 
 Each milestone ends with something usable. The order up to switch-over is
@@ -832,7 +948,7 @@ a proposal. Revise it as you go.
 | M0 | Single process: CC bridge in mirror mode with pinned CC settings, linear append-only log with global session ids, own system prompt, bash, read, write and edit through MCP (unsandboxed), line-mode client | Mirror log, aborting mid-tool without losing the cache (measured in cache-read tokens, abort order decided), resuming after a crash, ids of parallel calls |
 | M1 | Daemon plus client protocol over a unix socket, multiple sessions, restart resumes, Zellij pane opening, cache-debug, a minimal OpenAI-compatible provider (owned transcript, text and the four tools) | R5, R10, R14, one session core for both transcript modes |
 | M2 | Full-screen TUI: layouts, module widgets, mouse, mermaid diagrams in the transcript (decide O7) | R4, R23 |
-| M3 | Skills and AGENTS.md, session name, notifications, the question capability (an always-declared tool, provisional until O1), the module hook trait | Config compatibility, R13 |
+| M3 | Skills and AGENTS.md, session name, notifications, the question capability (an always-declared tool, provisional until O1), the module hook trait, pause and resume with pause all and SIGTERM (decide O10) | Config compatibility, R13, R27 |
 | M4 | Host sandbox on macOS: Seatbelt plus path rules and grants; network allowlist and secret proxy | R6 (host, macOS) |
 | M5 | Capability toggling (decide O1), modes as data (execute, plan, explore), web tools | R3, R24 |
 | M6 | OpenAI-compatible local provider at parity with the bridge (capabilities, modes), tree branching | R1 (tree), R11. **Switch-over.** |
@@ -858,3 +974,7 @@ a proposal. Revise it as you go.
   is used unattended.
 - **Scope:** the requirement list is large. Keep each milestone shippable
   and resist building later milestones early.
+- **Shutdown time:** after a SIGTERM the pause has to abort streams,
+  stop bridge processes and write its entries before the OS sends
+  SIGKILL. Recovery finishes an incomplete pause, but a bridged harness
+  that got no results or interrupt can lose its prompt cache.
